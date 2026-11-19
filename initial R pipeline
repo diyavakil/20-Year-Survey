@@ -1,0 +1,114 @@
+setwd("~/tasmanica_COI")
+suppressPackageStartupMessages({
+  library(Biostrings); library(DECIPHER); library(sangerseqR)
+})
+dir.create("results", showWarnings = FALSE)
+
+## pt 1: helper fx
+read_trim <- function(path, minQ = 20, w = 10, skip = 60) {
+  ab <- sangerseqR::read.abif(path)
+  bs <- strsplit(ab@data$PBAS.2, "")[[1]]
+  q  <- as.numeric(ab@data$PCON.2)
+  n  <- length(q)
+  empty <- list(bases = character(0), start = NA_integer_, meanQ = 0)
+  if (n < w) return(empty)
+  cs <- c(0, cumsum(q))
+  wm <- (cs[(w + 1):(n + 1)] - cs[1:(n - w + 1)]) / w
+  ok <- which(wm >= minQ)
+  if (length(ok) == 0) return(empty)
+  s <- min(ok); e <- max(ok) + w - 1
+  bs <- bs[s:e]; q <- q[s:e]
+  mq <- mean(q)
+  bs[q < minQ] <- "N"
+  bs[(s:e) <= skip] <- "N"
+  list(bases = bs, start = s, meanQ = mq)
+}
+
+trimN <- function(x) sub("N+$", "", sub("^N+", "", x))
+
+make_consensus <- function(fwd_path, rev_path, minQ = 20, min_len = 100,
+                           min_meanQ = 40, skip = 60) {
+  fr <- read_trim(fwd_path, minQ, skip = skip); rr <- read_trim(rev_path, minQ, skip = skip)
+  nf <- length(fr$bases); nr <- length(rr$bases)
+  use_f <- nf >= min_len && fr$meanQ >= min_meanQ
+  use_r <- nr >= min_len && rr$meanQ >= min_meanQ
+  f <- paste(fr$bases, collapse = "")
+  r <- as.character(reverseComplement(DNAString(paste(rr$bases, collapse = ""))))
+  out <- list(consensus = NA_character_, mode = "none", n_fwd = nf, n_rev = nr,
+              q_fwd = round(fr$meanQ, 1), q_rev = round(rr$meanQ, 1),
+              overlap_bp = 0, mismatches = 0, identity = NA, conflicts = data.frame())
+  if (!use_f && !use_r) return(out)
+  if (use_f && !use_r) { out$consensus <- trimN(f); out$mode <- "fwd_only"; return(out) }
+  if (!use_f && use_r) { out$consensus <- trimN(r); out$mode <- "rev_only"; return(out) }
+  
+  aln <- DECIPHER::AlignSeqs(DNAStringSet(c(fwd = f, rev = r)), verbose = FALSE)
+  a <- strsplit(as.character(aln[["fwd"]]), "")[[1]]
+  b <- strsplit(as.character(aln[["rev"]]), "")[[1]]
+  acgt <- c("A", "C", "G", "T")
+  both <- a %in% acgt & b %in% acgt
+  diff <- both & a != b
+  cons <- ifelse(a == "-", b, ifelse(b == "-", a, ifelse(a == b, a,
+                                                         ifelse(a == "N", b, ifelse(b == "N", a, "N")))))
+  fpos <- cumsum(a != "-"); rpos <- cumsum(b != "-")
+  out$conflicts <- data.frame(col = which(diff), fwd = a[diff], rev = b[diff],
+                              fwd_read_pos = fr$start - 1 + fpos[diff],
+                              rev_read_pos = rr$start - 1 + (nr - rpos[diff] + 1))
+  out$consensus  <- trimN(paste(cons[cons != "-"], collapse = ""))
+  out$mode       <- "paired"
+  out$overlap_bp <- sum(both); out$mismatches <- sum(diff)
+  out$identity   <- if (sum(both) > 0) 1 - sum(diff) / sum(both) else NA
+  out
+}
+
+get_path <- function(dir, dv)
+  list.files(dir, pattern = paste0("_", dv, "_.*\\.ab1$"), full.names = TRUE, recursive = TRUE)
+
+view_pos <- function(path, pos, flank = 20) {
+  sq <- readsangerseq(path)
+  n  <- length(primarySeq(sq))
+  chromatogram(sq, trim5 = max(pos - flank - 1, 0), trim3 = max(n - pos - flank, 0),
+               width = 2 * flank + 1, height = 3, showcalls = "both")
+}
+
+## pt 2: run consensus for all samples w chosen mask
+run_consensus <- function(skip = 80, fwd_dir = "raw/plate2_inj2", rev_dir = "raw/plate1_inj2") {
+  dvs <- unique(sub(".*_(DV[0-9]+)_.*", "\\1", list.files(rev_dir, pattern = "DV")))
+  dvs <- dvs[order(as.integer(sub("DV", "", dvs)))]
+  results <- lapply(dvs, function(dv) {
+    tryCatch(make_consensus(get_path(fwd_dir, dv), get_path(rev_dir, dv), skip = skip),
+             error = function(e) list(consensus = NA_character_,
+                                      mode = paste("error:", conditionMessage(e)),
+                                      n_fwd = NA, n_rev = NA, q_fwd = NA, q_rev = NA,
+                                      overlap_bp = NA, mismatches = NA, identity = NA,
+                                      conflicts = data.frame()))
+  })
+  names(results) <- dvs
+  n_N <- function(x) if (is.na(x$consensus)) NA else
+    lengths(regmatches(x$consensus, gregexpr("N", x$consensus)))
+  stats <- data.frame(
+    sample = dvs,
+    mode = sapply(results, `[[`, "mode"),
+    q_fwd = sapply(results, `[[`, "q_fwd"), q_rev = sapply(results, `[[`, "q_rev"),
+    overlap_bp = sapply(results, `[[`, "overlap_bp"),
+    mismatches = sapply(results, `[[`, "mismatches"),
+    identity = round(sapply(results, `[[`, "identity"), 3),
+    consensus_bp = sapply(results, function(x) if (is.na(x$consensus)) 0 else nchar(x$consensus)),
+    n_N = sapply(results, n_N), row.names = NULL)
+  stats$flag <- ifelse(stats$mode == "none", "NO_USABLE_READ",
+                       ifelse(stats$mode %in% c("fwd_only", "rev_only"), "SINGLE_READ",
+                              ifelse(!is.na(stats$identity) & stats$identity < 0.95, "CHECK_IDENTITY", "")))
+  ok   <- !is.na(sapply(results, `[[`, "consensus"))
+  cons <- DNAStringSet(sapply(results[ok], `[[`, "consensus"))
+  names(cons) <- dvs[ok]
+  writeXStringSet(cons, "results/consensus_all.fasta")
+  write.csv(stats, "results/consensus_stats.csv", row.names = FALSE)
+  conf <- do.call(rbind, lapply(dvs, function(dv) {
+    cf <- results[[dv]]$conflicts
+    if (is.null(cf) || nrow(cf) == 0) NULL else cbind(sample = dv, cf)
+  }))
+  if (!is.null(conf)) write.csv(conf, "results/consensus_conflicts.csv", row.names = FALSE)
+  list(results = results, stats = stats, cons = cons, conf = conf)
+}
+
+## pt 3: reload saved tables
+qc <- read.csv("results/my_QC_table.csv")
